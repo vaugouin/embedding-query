@@ -27,8 +27,8 @@ Semantic-index tooling of **Cinephile App** (`github.com/vaugouin/<repo>`, clone
 
 ---
 
-**Last Updated**: 2026-11-07
-**Current Version**: 1.0.4 
+**Last Updated**: 2026-12-05
+**Current Version**: 1.0.5 
 
 ## Backlog (Nestor second-brain)
 
