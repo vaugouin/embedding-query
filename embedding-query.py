@@ -29,12 +29,53 @@ SEARCH_SIMILARITY_THRESHOLD = config.getfloat('search', 'similarity_threshold', 
 # Read ls settings
 LIST_DOCUMENT_LIMIT = config.getint('ls', 'document_limit', fallback=50)
 
-# Set your OpenAI API key from environment variable
-openai.api_key = os.getenv("OPENAI_API_KEY")
+# PROVIDER-INDEP-004 (2026-12-14). Which embeddings the searches use: openai (text-embedding-3-large,
+# the collections themselves) or gemini (gemini-embedding-2 at 768 dimensions, the <name>_gemini768
+# copies written by embedding-update's embedding-mirror-gemini.py). config.ini [embedding] provider,
+# changed at runtime with "setting embedding provider <openai|gemini>". Each provider needs its own
+# key only when it is used: OPENAI_API_KEY or GOOGLE_API_KEY in .env.
+EMBEDDING_PROVIDER = config.get('embedding', 'provider', fallback='openai').strip().lower()
+GEMINI_EMBEDDING_MODEL = "gemini-embedding-2"
+GEMINI_EMBEDDING_DIM = 768
+# The query side of the instruction the documents were embedded with ("title: none | text: ...");
+# gemini-embedding-2 ignores task_type, the instruction goes in the text.
+GEMINI_QUERY_PREFIX = "task: search result | query: "
 
-# Validate that the API key was loaded
-if not openai.api_key:
-    raise ValueError("OPENAI_API_KEY not found in environment variables. Please check your .env file.")
+openai.api_key = os.getenv("OPENAI_API_KEY")
+if EMBEDDING_PROVIDER == "openai" and not openai.api_key:
+    raise ValueError("OPENAI_API_KEY not found in environment variables. Please check your .env file, "
+                     "or set [embedding] provider = gemini in config.ini.")
+
+
+def gemini_query_vector(strquery):
+    """One unit-norm 768-dimension vector, embedded like the API does it (gemini_embeddings.py)."""
+    from google import genai
+    from google.genai import types as genai_types
+    strkey = os.getenv("GOOGLE_API_KEY")
+    if not strkey:
+        raise ValueError("GOOGLE_API_KEY not found in environment variables (needed by provider gemini).")
+    response = genai.Client(api_key=strkey).models.embed_content(
+        model=GEMINI_EMBEDDING_MODEL,
+        contents=[genai_types.Content(parts=[genai_types.Part(text=GEMINI_QUERY_PREFIX + strquery)])],
+        config=genai_types.EmbedContentConfig(output_dimensionality=GEMINI_EMBEDDING_DIM))
+    vec = np.array(response.embeddings[0].values, dtype=np.float32)
+    norm = np.linalg.norm(vec)
+    return (vec / norm if norm else vec).tolist()
+
+
+def gemini_copy(collection):
+    """The <name>_gemini768 copy of a collection, checked to hold gemini-embedding-2@768; None if absent."""
+    strname = f"{collection.name}_gemini{GEMINI_EMBEDDING_DIM}"
+    try:
+        copy = chroma_client.get_collection(name=strname, embedding_function=None)
+    except Exception as e:
+        print(f"No Gemini copy {strname} ({e}).")
+        return None
+    meta = copy.metadata or {}
+    if meta.get("embedding_model") != GEMINI_EMBEDDING_MODEL or int(meta.get("embedding_dim") or 0) != GEMINI_EMBEDDING_DIM:
+        print(f"{strname}: metadata {meta} does not name {GEMINI_EMBEDDING_MODEL}@{GEMINI_EMBEDDING_DIM}; not searched.")
+        return None
+    return copy
 
 class OpenAIEmbeddingFunction:
     def __init__(self, model="text-embedding-3-large"):
@@ -174,11 +215,19 @@ def f_searchembeddings(collection, strquery):
     # Start timing the search operation
     start_time = time.time()
 
-    # Query ChromaDB using a text-based search
-    results = collection.query(
-        query_texts=[strquery],  # Query is converted into a vector
-        n_results=SEARCH_N_RESULTS
-    )
+    if EMBEDDING_PROVIDER == "gemini":
+        copy = gemini_copy(collection)
+        if copy is None:
+            return
+        print(f"Searching {copy.name} with {GEMINI_EMBEDDING_MODEL}@{GEMINI_EMBEDDING_DIM}")
+        collection = copy
+        results = collection.query(query_embeddings=[gemini_query_vector(strquery)], n_results=SEARCH_N_RESULTS)
+    else:
+        # Query ChromaDB using a text-based search
+        results = collection.query(
+            query_texts=[strquery],  # Query is converted into a vector
+            n_results=SEARCH_N_RESULTS
+        )
 
     # End timing and calculate duration
     end_time = time.time()
@@ -365,6 +414,7 @@ def print_available_commands():
     print("  setting ls limit <value>")
     print("  setting search n_result <value>")
     print("  setting search threshold <value>")
+    print("  setting embedding provider <openai|gemini> - which embeddings the searches use")
     print("  setting display        - show current settings")
     print("  quit / exit / q        - exit the program")
     print("  help                   - show this help message")
@@ -374,6 +424,9 @@ def print_current_settings():
     print(f"  LIST_DOCUMENT_LIMIT        = {LIST_DOCUMENT_LIMIT}")
     print(f"  SEARCH_N_RESULTS           = {SEARCH_N_RESULTS}")
     print(f"  SEARCH_SIMILARITY_THRESHOLD = {SEARCH_SIMILARITY_THRESHOLD}")
+    print(f"  EMBEDDING_PROVIDER         = {EMBEDDING_PROVIDER}"
+          + (f" ({GEMINI_EMBEDDING_MODEL}@{GEMINI_EMBEDDING_DIM}, <name>_gemini768 copies)" if EMBEDDING_PROVIDER == "gemini"
+             else " (text-embedding-3-large)"))
 
 COLLECTION_TABLE_HEADERS = [
     "Name",
@@ -612,6 +665,14 @@ while True:
                             print("Error: n_result value must be positive")
                     except ValueError:
                         print("Error: invalid n_result value, must be an integer")
+                elif setting_category == "embedding" and setting_name == "provider":
+                    if words[3].lower() in ("openai", "gemini"):
+                        EMBEDDING_PROVIDER = words[3].lower()
+                        print(f"EMBEDDING_PROVIDER updated to {EMBEDDING_PROVIDER}")
+                        if EMBEDDING_PROVIDER == "openai" and not openai.api_key:
+                            print("Warning: OPENAI_API_KEY is not set; searches will fail until it is.")
+                    else:
+                        print("Error: provider must be openai or gemini")
                 elif setting_category == "search" and setting_name == "threshold":
                     try:
                         new_value = float(words[3])

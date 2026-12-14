@@ -219,8 +219,18 @@ setting search n_result 5
 setting search threshold 0.8
 setting ls limit 100
 setting collections
+setting embedding provider gemini
 setting display
 ```
+
+### OpenAI or Gemini embeddings
+
+Since 2026-12-14 (PROVIDER-INDEP-004) the searches can use either embeddings model, like the API does per request:
+
+- `openai` (default): `text-embedding-3-large`, the collections themselves. Needs `OPENAI_API_KEY`.
+- `gemini`: `gemini-embedding-2` at 768 dimensions, searched in the `<name>_gemini768` copies that embedding-update's `embedding-mirror-gemini.py` writes. The query is embedded with the prefix `task: search result | query: ` and scaled to norm 1, as the API does it. A copy whose metadata names another model or dimension is not searched. Needs `GOOGLE_API_KEY`; `OPENAI_API_KEY` is then optional.
+
+Set it in `config.ini` (`[embedding] provider = gemini`, see `config.example.ini`) or at runtime with `setting embedding provider <openai|gemini>`; `setting display` shows the current one. `t2scharacters` has no Gemini copy.
 
 ### Collections Listing Output
 
